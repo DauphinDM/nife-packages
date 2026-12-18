@@ -1,0 +1,117 @@
+name: Publish package repositories
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 4 * * *"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install repository tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates \
+            gnupg \
+            rpm \
+            createrepo-c \
+            dpkg-dev \
+            pacman-package-manager \
+            makepkg \
+            libarchive-tools \
+            zstd \
+            python3
+
+      - name: Download latest Nife release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="DauphinDM/nife"
+          tag="$(gh release view --repo "$repo" --json tagName --jq .tagName)"
+          if [[ ! "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "Unexpected latest release tag: $tag" >&2
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}"
+          echo "NIFE_TAG=$tag" >> "$GITHUB_ENV"
+          echo "NIFE_VERSION=$version" >> "$GITHUB_ENV"
+          mkdir -p incoming
+          gh release download "$tag" --repo "$repo" --dir incoming --clobber \
+            --pattern "nife_${version}-1_amd64.deb" \
+            --pattern "nife-${version}-1.x86_64.rpm" \
+            --pattern "nife-${version}-1-x86_64.pkg.tar.zst"
+          ls -l incoming
+
+      - name: Import package signing key
+        env:
+          NIFE_GPG_PRIVATE_KEY: ${{ secrets.NIFE_GPG_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NIFE_GPG_PRIVATE_KEY:-}" ]; then
+            echo "NIFE_GPG_PRIVATE_KEY secret is not configured" >&2
+            exit 1
+          fi
+          gnupg_home="$(mktemp -d "${RUNNER_TEMP:-/tmp}/nife-gnupg.XXXXXX")"
+          chmod 700 "$gnupg_home"
+          echo "GNUPGHOME=$gnupg_home" >> "$GITHUB_ENV"
+          printf '%s\n' "$NIFE_GPG_PRIVATE_KEY" | gpg --batch --homedir "$gnupg_home" --import
+          fpr="$(gpg --batch --homedir "$gnupg_home" --with-colons --list-secret-keys 6956B753A5C1751DA32C42AB6CB270459AF64E01 | awk -F: '$1 == "fpr" { print $10; exit }')"
+          if [ "$fpr" != "6956B753A5C1751DA32C42AB6CB270459AF64E01" ]; then
+            echo "NIFE_GPG_PRIVATE_KEY does not contain the expected signing key (got: ${fpr:-none})" >&2
+            exit 1
+          fi
+
+      - name: Build signed repositories
+        run: |
+          set -euo pipefail
+          python3 scripts/build_repo.py \
+            --assets-dir incoming \
+            --site site \
+            --version "$NIFE_VERSION" \
+            --key-id 6956B753A5C1751DA32C42AB6CB270459AF64E01
+
+      - name: Remove temporary signing key and incoming assets
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -n "${GNUPGHOME:-}" ] && [ -d "$GNUPGHOME" ]; then
+            gpgconf --homedir "$GNUPGHOME" --kill all || true
+            rm -rf "$GNUPGHOME"
+          fi
+          rm -rf incoming
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
